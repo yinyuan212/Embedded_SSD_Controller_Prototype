@@ -27,8 +27,9 @@
 #include <string.h>
 #include "nand_flash.h"
 #include "ftl_mapping.h"
-#include "garbage_collect.h"
-#include "nvme_hif.h"
+#include "nvme_core.h" // 我們自定義的結構體
+#include <stdio.h>
+#include <string.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -58,6 +59,37 @@ const osThreadAttr_t defaultTask_attributes = {
   .stack_size = 128 * 4,
   .priority = (osPriority_t) osPriorityNormal,
 };
+/* Definitions for Host_CMD_RX_Tas */
+osThreadId_t Host_CMD_RX_TasHandle;
+const osThreadAttr_t Host_CMD_RX_Tas_attributes = {
+  .name = "Host_CMD_RX_Tas",
+  .stack_size = 512 * 4,
+  .priority = (osPriority_t) osPriorityAboveNormal,
+};
+/* Definitions for FTL_Worker_Task */
+osThreadId_t FTL_Worker_TaskHandle;
+const osThreadAttr_t FTL_Worker_Task_attributes = {
+  .name = "FTL_Worker_Task",
+  .stack_size = 512 * 4,
+  .priority = (osPriority_t) osPriorityNormal,
+};
+/* Definitions for Host_Rsp_TX_Tas */
+osThreadId_t Host_Rsp_TX_TasHandle;
+const osThreadAttr_t Host_Rsp_TX_Tas_attributes = {
+  .name = "Host_Rsp_TX_Tas",
+  .stack_size = 512 * 4,
+  .priority = (osPriority_t) osPriorityNormal,
+};
+/* Definitions for SQ_Queue */
+osMessageQueueId_t SQ_QueueHandle;
+const osMessageQueueAttr_t SQ_Queue_attributes = {
+  .name = "SQ_Queue"
+};
+/* Definitions for CQ_Queue */
+osMessageQueueId_t CQ_QueueHandle;
+const osMessageQueueAttr_t CQ_Queue_attributes = {
+  .name = "CQ_Queue"
+};
 /* USER CODE BEGIN PV */
 uint8_t flash_id_buffer[5] = {0}; // 用來裝 NAND 晶片回傳的 ID
 /* USER CODE END PV */
@@ -68,104 +100,16 @@ static void MX_GPIO_Init(void);
 static void MX_SPI1_Init(void);
 static void MX_USART2_UART_Init(void);
 void StartDefaultTask(void *argument);
+extern void Start_Host_CMD_RX_Task(void *argument);
+extern void Start_FTL_Worker_Task(void *argument);
+extern void Start_Host_Rsp_TX_Task(void *argument);
 
 /* USER CODE BEGIN PFP */
-void Test_Read_W25N_ID(void);
-
-// --- 巨集定義，方便控制 CS 腳位 ---
-#define NAND_CS_LOW()  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_RESET)
-#define NAND_CS_HIGH() HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_SET)
-
-void NAND_Unlock_All(void) {
-    // 指令 0x1F (寫入狀態暫存器) + 暫存器位址 0xA0 (SR1) + 資料 0x00 (全解鎖)
-    uint8_t cmd[3] = {0x1F, 0xA0, 0x00};
-
-    NAND_CS_LOW();
-    HAL_SPI_Transmit(&hspi1, cmd, 3, HAL_MAX_DELAY);
-    NAND_CS_HIGH();
-}
-
-// 1. 等待晶片忙碌結束 (最重要！)
-void NAND_Wait_Ready(void) {
-    uint8_t cmd[2] = {0x0F, 0xC0}; // 讀取狀態暫存器 3 (Status Register 3)
-    uint8_t status = 0xFF;
-
-    do {
-        NAND_CS_LOW();
-        HAL_SPI_Transmit(&hspi1, cmd, 2, HAL_MAX_DELAY);
-        HAL_SPI_Receive(&hspi1, &status, 1, HAL_MAX_DELAY);
-        NAND_CS_HIGH();
-    } while ((status & 0x01) == 0x01); // 檢查最低位元 (BUSY Bit)，如果是 1 代表還在忙
-}
-
-// 2. 開啟寫入權限 (每次 Erase 或 Program 前都要呼叫)
-void NAND_Write_Enable(void) {
-    uint8_t cmd = 0x06;
-    NAND_CS_LOW();
-    HAL_SPI_Transmit(&hspi1, &cmd, 1, HAL_MAX_DELAY);
-    NAND_CS_HIGH();
-}
-
-// 3. 區塊抹除 (Block Erase) - 寫入前必須先抹除！
-void NAND_Block_Erase(uint16_t page_addr) {
-    NAND_Write_Enable(); // 解鎖
-
-    // 指令 0xD8 + 8-bit Dummy (0x00) + 16-bit Page 位址
-    uint8_t cmd[4] = {0xD8, 0x00, (uint8_t)(page_addr >> 8), (uint8_t)(page_addr & 0xFF)};
-
-    NAND_CS_LOW();
-    HAL_SPI_Transmit(&hspi1, cmd, 4, HAL_MAX_DELAY);
-    NAND_CS_HIGH();
-
-    NAND_Wait_Ready(); // 等待抹除完成 (可能需要幾毫秒)
-}
-
-// 4. 寫入資料 (Page Program)
-void NAND_Page_Program(uint16_t page_addr, uint8_t *data, uint16_t len) {
-    NAND_Write_Enable(); // 解鎖
-
-    // --- 階段 A：把資料推入晶片內部的 Buffer ---
-    // 指令 0x02 + 16-bit Column 位址 (這裡從 0x0000 開始寫)
-    uint8_t cmd_load[3] = {0x02, 0x00, 0x00};
-    NAND_CS_LOW();
-    HAL_SPI_Transmit(&hspi1, cmd_load, 3, HAL_MAX_DELAY);
-    HAL_SPI_Transmit(&hspi1, data, len, HAL_MAX_DELAY); // 傳送真實資料
-    NAND_CS_HIGH();
-
-    // --- 階段 B：命令晶片把 Buffer 的資料燒進 Flash 陣列 ---
-    // 指令 0x10 + 8-bit Dummy (0x00) + 16-bit Page 位址
-    uint8_t cmd_exec[4] = {0x10, 0x00, (uint8_t)(page_addr >> 8), (uint8_t)(page_addr & 0xFF)};
-    NAND_CS_LOW();
-    HAL_SPI_Transmit(&hspi1, cmd_exec, 4, HAL_MAX_DELAY);
-    NAND_CS_HIGH();
-
-    NAND_Wait_Ready(); // 等待燒錄完成
-}
-
-// 5. 讀取資料 (Page Read)
-void NAND_Page_Read(uint16_t page_addr, uint8_t *buffer, uint16_t len) {
-    // --- 階段 A：命令晶片把資料從陣列抽到 Buffer ---
-    // 指令 0x13 + 8-bit Dummy (0x00) + 16-bit Page 位址
-    uint8_t cmd_read[4] = {0x13, 0x00, (uint8_t)(page_addr >> 8), (uint8_t)(page_addr & 0xFF)};
-    NAND_CS_LOW();
-    HAL_SPI_Transmit(&hspi1, cmd_read, 4, HAL_MAX_DELAY);
-    NAND_CS_HIGH();
-
-    NAND_Wait_Ready(); // 等待資料抽取完成
-
-    // --- 階段 B：把資料從 Buffer 讀回 STM32 ---
-    // 指令 0x03 + 16-bit Column 位址 (0x0000) + 8-bit Dummy (0x00)
-    uint8_t cmd_get[4] = {0x03, 0x00, 0x00, 0x00};
-    NAND_CS_LOW();
-    HAL_SPI_Transmit(&hspi1, cmd_get, 4, HAL_MAX_DELAY);
-    HAL_SPI_Receive(&hspi1, buffer, len, HAL_MAX_DELAY); // 接收真實資料
-    NAND_CS_HIGH();
-}
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-extern uint8_t global_write_buffer[];
+
 /* USER CODE END 0 */
 
 /**
@@ -200,67 +144,6 @@ int main(void)
   MX_SPI1_Init();
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
-//  Test_Read_W25N_ID();
-  uint16_t target_page = 0x0000; // 我們拿第 0 頁來開刀
-
-  // 準備要寫入的資料
-//  uint8_t write_buf[64] = "Hello NAND! This is a test from STM32.";
-  // 準備用來接收的空白 Buffer
-  uint8_t read_buf[64] = {0};
-
-  printf("\r\n--- 測試開始 ---\r\n");
-  NAND_Unlock_All();
-
-//  // 1. 抹除區塊 (這一步絕對不能省)
-//  printf("1. Erasing Block 0...\r\n");
-//  NAND_Block_Erase(target_page);
-//
-//  // 2. 寫入資料
-//  printf("2. Programming Page 0...\r\n");
-//  NAND_Page_Program(target_page, write_buf, 64);
-
-  // 3. 讀取資料
-  printf("3. Reading Page 0...\r\n");
-  NAND_Page_Read(target_page, read_buf, 64);
-
-  // 4. 印出結果驗證
-  printf("Read Data: %s\r\n", read_buf);
-  printf("--- end ---\r\n");
-  // 1. 直接硬體強制開啟 USART2 中斷，優先權設 5 (配合 FreeRTOS)
-//    HAL_NVIC_SetPriority(USART2_IRQn, 5, 0);
-//    HAL_NVIC_EnableIRQ(USART2_IRQn);
-//
-//
-//    printf("\r\n=== NVMe SSD Controller Booting ===\r\n");
-//
-//    // 1. 初始化底層 Flash、FTL Mapping Table 以及 GC 模組
-//    nand_init();
-//    ftl_init();
-//    gc_init();
-//
-//    // 2. 初始化 NVMe 的 SQ 與 CQ
-//    NVMe_Init();
-//
-//    // 3. 模擬電腦 (Host) 瞬間下達多筆讀寫指令
-//    printf("[HOST] Sending async commands to Submission Queue...\r\n");
-
-    // 這裡我們只先塞 5 個指令測試 (注意：不要超過 QUEUE_DEPTH，否則 Queue 會滿)
-//    for (int i = 0; i < 5; i++) {
-//        NVMe_SQ_Entry cmd;
-//        cmd.cmd_id = 1000 + i; // 指令編號
-//        cmd.opcode = 0x02;     // 0x02 代表寫入 (Write)
-//        cmd.lba = i * 2;       // 邏輯位址 (LBA 0, 2, 4, 6, 8)
-//        cmd.length = NAND_BYTES_PER_PAGE;
-//
-//        // 瞬間推進 SQ
-//        if (Host_Push_SQ(cmd)) {
-//            printf("[HOST] Pushed CMD_ID: %lu, LBA: %lu to SQ\r\n", cmd.cmd_id, cmd.lba);
-//        } else {
-//            printf("[HOST] SQ is FULL! Cannot push CMD_ID: %lu\r\n", cmd.cmd_id);
-//        }
-//    }
-//
-//    printf("[HOST] All commands pushed! OS Kernel Starting...\r\n\n");
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -278,6 +161,13 @@ int main(void)
   /* start timers, add new ones, ... */
   /* USER CODE END RTOS_TIMERS */
 
+  /* Create the queue(s) */
+  /* creation of SQ_Queue */
+  SQ_QueueHandle = osMessageQueueNew (8, sizeof(NVMe_SQ_Entry), &SQ_Queue_attributes);
+
+  /* creation of CQ_Queue */
+  CQ_QueueHandle = osMessageQueueNew (8, sizeof(NVMe_CQ_Entry), &CQ_Queue_attributes);
+
   /* USER CODE BEGIN RTOS_QUEUES */
   /* add queues, ... */
   /* USER CODE END RTOS_QUEUES */
@@ -286,20 +176,18 @@ int main(void)
   /* creation of defaultTask */
   defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
 
+  /* creation of Host_CMD_RX_Tas */
+  Host_CMD_RX_TasHandle = osThreadNew(Start_Host_CMD_RX_Task, NULL, &Host_CMD_RX_Tas_attributes);
+
+  /* creation of FTL_Worker_Task */
+  FTL_Worker_TaskHandle = osThreadNew(Start_FTL_Worker_Task, NULL, &FTL_Worker_Task_attributes);
+
+  /* creation of Host_Rsp_TX_Tas */
+  Host_Rsp_TX_TasHandle = osThreadNew(Start_Host_Rsp_TX_Task, NULL, &Host_Rsp_TX_Tas_attributes);
+
   /* USER CODE BEGIN RTOS_THREADS */
     /* add threads, ... */
-    // 1. 宣告定義在 nvme_hif.c 中的任務函數
-    extern void NVMe_WorkerTask(void *argument);   // 👈 就是這行不見了！
 
-    // 2. 設定 NVMe_WorkerTask 的屬性 (給大一點的 Stack Size 以免 FTL 寫入時當機)
-    const osThreadAttr_t nvmeTask_attributes = {
-      .name = "nvmeTask",
-      .stack_size = 512 * 4,
-      .priority = (osPriority_t) osPriorityNormal,
-    };
-
-    // 3. 創建並啟動 SSD 核心任務
-    osThreadNew(NVMe_WorkerTask, NULL, &nvmeTask_attributes);
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -576,70 +464,9 @@ PUTCHAR_PROTOTYPE
     return ch;
 }
 
-// --- 改良版：接收中斷 (過濾掉干擾字元) ---
-#define UART_BUF_SIZE 128
-uint8_t rx_byte;
-char host_cmd_buffer[UART_BUF_SIZE];
-volatile uint8_t cmd_idx = 0;
-volatile uint8_t cmd_ready = 0;
-
-// --- 新增：錯誤重生機制 ---
-// 當發生 Overrun 或干擾時，強制清除錯誤並重新張開耳朵
-void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
-    if (huart->Instance == USART2) {
-        // 清除硬體錯誤旗標
-        __HAL_UART_CLEAR_OREFLAG(huart);
-        __HAL_UART_CLEAR_NEFLAG(huart);
-        __HAL_UART_CLEAR_FEFLAG(huart);
-
-        // 重新啟動中斷接收！
-        HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
-    }
-}
-
-void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart) {
-    if (huart->Instance == USART2) {
-        if (rx_byte == '\n') {
-            host_cmd_buffer[cmd_idx] = '\0'; // 字串結尾
-            cmd_ready = 1;                   // 立起旗標通知 Task
-        } else {
-            // 加入防呆：只接收正常字元，忽略 \r 或垃圾訊號
-            if (cmd_idx < UART_BUF_SIZE - 1 && rx_byte != '\r') {
-                host_cmd_buffer[cmd_idx++] = rx_byte;
-            }
-        }
-
-        if (cmd_ready == 0) {
-            HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
-        }
-    }
-}
 
 extern SPI_HandleTypeDef hspi1;
 
-void Test_Read_W25N_ID(void) {
-    uint8_t reset_cmd = 0xFF; // W25N Device Reset 指令
-    uint8_t tx_cmd[5] = {0x9F, 0x00, 0x00, 0x00, 0x00};
-
-    // --- 階段 1：強制硬體重置 (Device Reset) ---
-    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_RESET);
-    HAL_SPI_Transmit(&hspi1, &reset_cmd, 1, HAL_MAX_DELAY);
-    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_SET);
-
-    // 給 NAND Flash 1000 毫秒的時間重置內部狀態機 (極度重要)
-    HAL_Delay(1000);
-
-    // --- 階段 2：讀取 JEDEC ID ---
-    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_RESET);
-    HAL_SPI_TransmitReceive(&hspi1, tx_cmd, flash_id_buffer, 5, HAL_MAX_DELAY);
-    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_SET);
-
-    printf("W25N ID: ");
-    for(int i = 0; i < 5; i++) {
-        printf("%02X ", flash_id_buffer[i]);
-    }
-    printf("\r\n");
-}
 /* USER CODE END 4 */
 
 /* USER CODE BEGIN Header_StartDefaultTask */
@@ -654,46 +481,7 @@ void StartDefaultTask(void *argument)
   /* init code for USB_HOST */
   MX_USB_HOST_Init();
   /* USER CODE BEGIN 5 */
-  printf("NVMe Controller Ready. Waiting for Host commands...\r\n");
-
-      // 啟動第一次 UART 接收中斷
-      HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
-
-      for(;;) {
-          // 檢查是否有來自 Python 的完整指令
-          if (cmd_ready == 1) {
-              NVMe_SQ_Entry new_cmd = {0};
-              char cmd_type;
-              char payload[64] = {0};
-
-              // 解析字串: "W,100,10,Data" 或 "R,101,10"
-              if (host_cmd_buffer[0] == 'W') {
-                  sscanf(host_cmd_buffer, "%c,%lu,%lu,%63s", &cmd_type, &new_cmd.cmd_id, &new_cmd.lba, payload);
-                  new_cmd.opcode = 0x02; // Write
-
-                  // 【重要】你需要一個全域或獨立的 Buffer 來暫存寫入的 Payload，供 FTL 使用
-                  // 這裡簡化處理，實際建議將 payload 指標放入 SQ_Entry 中
-                  strcpy((char*)global_write_buffer, payload);
-              }
-              else if (host_cmd_buffer[0] == 'R') {
-                  sscanf(host_cmd_buffer, "%c,%lu,%lu", &cmd_type, &new_cmd.cmd_id, &new_cmd.lba);
-                  new_cmd.opcode = 0x01; // Read
-              }
-
-              // 將解析好的結構體推入 Submission Queue
-              if (Host_Push_SQ(new_cmd)) {
-                  // 推送成功
-              }
-
-              // 清理狀態，重新開啟 UART 接收
-              cmd_idx = 0;
-              memset(host_cmd_buffer, 0, UART_BUF_SIZE);
-              cmd_ready = 0;
-              HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
-          }
-
-          osDelay(10); // 讓出 CPU
-      }
+  osThreadExit();
   /* USER CODE END 5 */
 }
 

@@ -34,7 +34,7 @@ def send_command_and_wait(ser, cmd_str):
             print(f"[CQ -> Host] 收到回報: {response}\n")
             break
         if time.time() > timeout:
-            print("[Error] 等待 CQ 回應超時！(請確認 STM32 是否當機)\n")
+            print("[Error] 等待 CQ 回應超時！\n")
             break
 
 try:

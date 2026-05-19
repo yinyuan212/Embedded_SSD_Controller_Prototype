@@ -2,8 +2,10 @@
 CAD.formats=
 CAD.pinconfig=
 CAD.provider=
-FREERTOS.IPParameters=Tasks01,configUSE_NEWLIB_REENTRANT
-FREERTOS.Tasks01=defaultTask,24,128,StartDefaultTask,Default,NULL,Dynamic,NULL,NULL
+FREERTOS.FootprintOK=true
+FREERTOS.IPParameters=Tasks01,configUSE_NEWLIB_REENTRANT,Queues01,FootprintOK
+FREERTOS.Queues01=SQ_Queue,8,NVMe_SQ_Entry,0,Dynamic,NULL,NULL;CQ_Queue,8,NVMe_CQ_Entry,0,Dynamic,NULL,NULL
+FREERTOS.Tasks01=defaultTask,24,128,StartDefaultTask,Default,NULL,Dynamic,NULL,NULL;Host_CMD_RX_Tas,32,512,Start_Host_CMD_RX_Task,As external,NULL,Dynamic,NULL,NULL;FTL_Worker_Task,24,512,Start_FTL_Worker_Task,As external,NULL,Dynamic,NULL,NULL;Host_Rsp_TX_Tas,24,512,Start_Host_Rsp_TX_Task,As external,NULL,Dynamic,NULL,NULL
 FREERTOS.configUSE_NEWLIB_REENTRANT=1
 File.Version=6
 GPIO.groupedBy=Group By Peripherals

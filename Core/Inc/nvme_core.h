@@ -7,6 +7,7 @@
 // 定義 SSD 操作碼 (Opcode)
 #define NVME_OP_READ  0x01
 #define NVME_OP_WRITE 0x02
+#define NVME_OP_SAVE  0x03
 
 // 這是要在 Submission Queue (SQ) 裡面排隊的包裹結構
 typedef struct {

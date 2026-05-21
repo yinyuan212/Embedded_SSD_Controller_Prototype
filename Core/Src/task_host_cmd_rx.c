@@ -82,6 +82,11 @@ void Start_Host_CMD_RX_Task(void *argument)
                 sscanf(host_cmd_buffer, "%c,%lu,%lu", &op_char, &sq_entry.cmd_id, &sq_entry.lba);
                 sq_entry.opcode = NVME_OP_READ;
                 memset(sq_entry.data, 0, sizeof(sq_entry.data));
+            } else if (host_cmd_buffer[0] == 'S') {
+                sscanf(host_cmd_buffer, "%c,%lu", &op_char, &sq_entry.cmd_id);
+                sq_entry.opcode = NVME_OP_SAVE;
+                sq_entry.lba = 0;
+                memset(sq_entry.data, 0, sizeof(sq_entry.data));
             }
 
             // --- 將 Struct 推入 Submission Queue ---
@@ -89,7 +94,7 @@ void Start_Host_CMD_RX_Task(void *argument)
 			if (status == osOK) {
 				// 🚀 透視眼：偷看目前 Queue 裡面有幾個包裹 (等於 Semaphore 的計數值)
 				uint32_t count = osMessageQueueGetCount(SQ_QueueHandle);
-				printf("[Task A] Semaphore/Count value = %lu\r\n", count);
+//				printf("[Task A] Semaphore/Count value = %lu\r\n", count);
 			}
 
             if (status == osOK) {

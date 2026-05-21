@@ -4,16 +4,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-// --- GC 與硬體常數定義 ---
-// 假設 Host 看到的容量是 1024 Pages (LBA 0~1023)
-// 實體 Flash 必須給更多，這叫做 Over-Provisioning (OP 超額配置)
-// 這裡給予 16 個資料 Block + 4 個備用 Block = 總共 20 個實體 Block
-#define TOTAL_NAND_BLOCKS    20
-#define NAND_PAGES_PER_BLOCK 64
-#define NAND_BYTES_PER_PAGE  64
-
 // 當系統剩餘的 Free Block 少於等於這個數字時，強制觸發 GC
-#define GC_THRESHOLD_BLOCKS  2
+#define GC_THRESHOLD_BLOCKS  5
 
 // --- 介面宣告 ---
 void gc_init(void);

@@ -26,7 +26,7 @@ void Start_FTL_Worker_Task(void *argument)
         if (status == osOK) {
 
         	uint32_t count = osMessageQueueGetCount(SQ_QueueHandle);
-			printf("[Task B] Semaphore/Count value = %lu\r\n", count);
+//			printf("[Task B] Semaphore/Count value = %lu\r\n", count);
 
             tx_rsp.cmd_id = rx_cmd.cmd_id;
             tx_rsp.status = 0;
@@ -47,6 +47,9 @@ void Start_FTL_Worker_Task(void *argument)
                 } else {
                     memcpy(tx_rsp.data, read_buffer, sizeof(tx_rsp.data));
                 }
+            } else if (rx_cmd.opcode == NVME_OP_SAVE) {
+                ftl_save_metadata();
+                tx_rsp.status = 0;
             }
 
             osMessageQueuePut(CQ_QueueHandle, &tx_rsp, 0, osWaitForever);
